@@ -1,13 +1,12 @@
-"""KhaboNow BI dashboard — Streamlit in Snowflake (warehouse runtime).
+"""KhaboNow BI dashboard — Streamlit in Snowflake Workspaces (container runtime).
 
-Deploy in KHABONOW_DB.CONSUME using KHABONOW_BI_WH. The only business
+Set query warehouse KHABONOW_BI_WH in the workspace and deploy target. The only business
 object queried is the secure city/day KPI view. No credentials required.
 """
 from datetime import datetime, timezone
 
 import pandas as pd
 import streamlit as st
-from snowflake.snowpark.context import get_active_session
 
 WAREHOUSE = "KHABONOW_BI_WH"
 VIEW = "KHABONOW_DB.CONSUME.V_CITY_DAILY_KPIS"
@@ -49,9 +48,8 @@ def add_rates(frame):
 
 
 def load_data():
-    session = get_active_session()
-    session.use_warehouse(WAREHOUSE)
-    return prepare_data(session.sql(QUERY).to_pandas())
+    conn = st.connection("snowflake")
+    return prepare_data(conn.query(QUERY, ttl=0))
 
 
 def grouped(frame, key):
@@ -94,3 +92,107 @@ def main():
                      "view availability and permissions, then retry Refresh.")
             st.stop()
     df = st.session_state["khabonow_data"]
+    stamp = st.session_state["khabonow_loaded_at"].strftime("%Y-%m-%d %H:%M:%S UTC")
+    st.sidebar.caption(f"Last fetched: {stamp}")
+    st.sidebar.caption("Refresh reads the current view; it does not run or refresh the ETL pipeline.")
+    if df.empty:
+        st.info("No KPI data available yet. Load the vendor files and let the curated pipeline refresh.")
+        st.stop()
+
+    cities = sorted(df["CITY"].dropna().unique().tolist())
+    selected = st.sidebar.multiselect("Cities", cities, default=cities)
+    first, last = df["ORDER_DATE"].min().date(), df["ORDER_DATE"].max().date()
+    date_range = st.sidebar.date_input("Order date range", value=(first, last),
+                                      min_value=first, max_value=last)
+    if not isinstance(date_range, (tuple, list)) or len(date_range) != 2:
+        st.info("Select both a start and an end date.")
+        st.stop()
+    if not selected:
+        st.info("Select at least one city.")
+        st.stop()
+    start, end = map(pd.Timestamp, date_range)
+    filtered = df.loc[df["CITY"].isin(selected) & df["ORDER_DATE"].between(start, end)].copy()
+    if filtered.empty:
+        st.info("No data for the selected cities and dates.")
+        st.stop()
+    filtered = add_rates(filtered)
+    total = int(filtered["TOTAL_ORDERS"].sum())
+    delivered = int(filtered["DELIVERED_ORDERS"].sum())
+    cancelled = int(filtered["CANCELLED_ORDERS"].sum())
+    pending = int(filtered["PENDING_ORDERS"].sum())
+    revenue = filtered["DELIVERED_REVENUE"].sum()
+
+    st.subheader("Performance overview")
+    for col, (label, value) in zip(st.columns(4), [
+        ("Total orders", f"{total:,}"), ("Delivered", f"{delivered:,}"),
+        ("Cancelled", f"{cancelled:,}"), ("Delivered revenue", f"৳{revenue:,.2f}")
+    ]):
+        col.metric(label, value)
+    for col, (label, value) in zip(st.columns(4), [
+        ("Other / in progress", f"{pending:,}"), ("Delivery rate", fmt_rate(delivered, total)),
+        ("Cancellation rate", fmt_rate(cancelled, total)),
+        ("Revenue per delivered order", f"৳{revenue / delivered:,.2f}" if delivered else "N/A")
+    ]):
+        col.metric(label, value)
+
+    daily = grouped(filtered, "ORDER_DATE")
+    city = grouped(filtered, "CITY")
+    st.divider()
+    st.subheader("Order volume and revenue")
+    left, right = st.columns(2)
+    with left:
+        st.markdown("**Daily order status**")
+        st.bar_chart(daily[["DELIVERED_ORDERS", "CANCELLED_ORDERS", "PENDING_ORDERS"]].rename(columns=LABELS))
+    with right:
+        st.markdown("**Daily delivered revenue (BDT)**")
+        st.bar_chart(daily[["DELIVERED_REVENUE"]].rename(columns=LABELS))
+    left, right = st.columns(2)
+    with left:
+        st.markdown("**Orders by city**")
+        st.bar_chart(city[["TOTAL_ORDERS"]].rename(columns=LABELS))
+    with right:
+        st.markdown("**Delivered revenue by city (BDT)**")
+        st.bar_chart(city[["DELIVERED_REVENUE"]].rename(columns=LABELS))
+
+    st.divider()
+    st.subheader("Delivery quality by city and day")
+    left, right = st.columns(2)
+    with left:
+        st.markdown("**Average delivery time (minutes)**")
+        if filtered["AVG_DELIVERY_MINUTES"].notna().any():
+            quality_chart(filtered, "AVG_DELIVERY_MINUTES")
+        else:
+            st.info("No delivery time measurements for this selection.")
+    with right:
+        st.markdown("**Average customer rating**")
+        if filtered["AVG_RATING"].notna().any():
+            quality_chart(filtered, "AVG_RATING")
+        else:
+            st.info("No customer ratings for this selection.")
+    st.caption("Delivery time and rating are shown at the original city/day grain. "
+               "The secure view does not expose non-null measurement counts, so an exact "
+               "overall weighted average cannot be reconstructed. Missing averages are not zero.")
+
+    st.divider()
+    st.subheader("City performance summary")
+    city_table = city.reset_index().rename(columns=LABELS)
+    for label in ["Revenue (BDT)", "Delivery rate (%)", "Cancellation rate (%)"]:
+        city_table[label] = city_table[label].round(2)
+    st.dataframe(city_table, use_container_width=True, hide_index=True)
+
+    st.subheader("Daily KPI details")
+    details = filtered.sort_values(["ORDER_DATE", "CITY"]).copy()
+    details["ORDER_DATE"] = details["ORDER_DATE"].dt.date
+    details = details[["ORDER_DATE", "CITY"] + SUM_COLUMNS + ["PENDING_ORDERS"]
+                      + AVG_COLUMNS + ["DELIVERY_RATE", "CANCELLATION_RATE"]].rename(columns=LABELS)
+    details["Delivery rate (%)"] = details["Delivery rate (%)"].round(2)
+    details["Cancellation rate (%)"] = details["Cancellation rate (%)"].round(2)
+    st.dataframe(details, use_container_width=True, hide_index=True)
+    st.caption(f"{len(details)} city/day rows • {len(selected)} selected cities • {start.date()} to {end.date()}")
+    st.download_button("Download filtered KPIs (CSV)", data=details.to_csv(index=False).encode("utf-8-sig"),
+                       file_name="khabonow_city_daily_kpis.csv", mime="text/csv")
+    st.caption(f"Source: {VIEW} • Read-only dashboard")
+
+
+if __name__ == "__main__":
+    main()
